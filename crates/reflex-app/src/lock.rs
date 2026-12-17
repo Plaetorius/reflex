@@ -22,6 +22,16 @@ pub const ALREADY_RUNNING: &str = "already_running";
 /// The exit code of a refused start (`EX_TEMPFAIL`).
 pub const EXIT_ALREADY_RUNNING: i32 = 75;
 
+/// How long a held lock is tried again before the start is refused. A lock
+/// just let go can outlive its holder for an instant: a child being started
+/// at that moment holds a copy of the descriptor until it runs its program
+/// (which closes it). A restart right after a quit must not be refused for
+/// that.
+pub const RETRY_FOR: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The pause between two tries.
+const RETRY_EVERY: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// The lock, held until dropped (or the process ends).
 #[derive(Debug)]
 pub struct EngineLock {
@@ -59,7 +69,8 @@ impl LockError {
     }
 }
 
-/// Takes the lock in `dir` (created when missing), without waiting.
+/// Takes the lock in `dir` (created when missing). A held lock is tried
+/// again for [`RETRY_FOR`] at most, then refused.
 pub fn acquire(dir: &Path) -> Result<EngineLock, LockError> {
     std::fs::create_dir_all(dir).map_err(|e| LockError::Io(e.to_string()))?;
     let path = dir.join(LOCK_FILE);
@@ -70,14 +81,21 @@ pub fn acquire(dir: &Path) -> Result<EngineLock, LockError> {
         .truncate(false)
         .open(&path)
         .map_err(|e| LockError::Io(e.to_string()))?;
-    // SAFETY: a valid open descriptor, owned by `file` for the whole call.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
+    let deadline = std::time::Instant::now() + RETRY_FOR;
+    loop {
+        // SAFETY: a valid open descriptor, owned by `file` for the whole call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
         let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::EWOULDBLOCK) => Err(LockError::Held(holder(&path))),
-            _ => Err(LockError::Io(err.to_string())),
-        };
+        match err.raw_os_error() {
+            Some(libc::EWOULDBLOCK) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(RETRY_EVERY)
+            }
+            Some(libc::EWOULDBLOCK) => return Err(LockError::Held(holder(&path))),
+            _ => return Err(LockError::Io(err.to_string())),
+        }
     }
     // The holder's process id, for the refusal line of the next one.
     let _ = file.set_len(0);
@@ -104,6 +122,24 @@ mod tests {
         assert!(second.line().starts_with("already_running: "));
         drop(first);
         assert!(acquire(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_lock_let_go_within_the_retry_time_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = acquire(dir.path()).unwrap();
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(first);
+        });
+        assert!(acquire(dir.path()).is_ok(), "taken once let go");
+        let_go.join().unwrap();
+        // Still held after the retry time: refused, without waiting longer.
+        let held = acquire(dir.path()).unwrap();
+        let t = std::time::Instant::now();
+        assert!(acquire(dir.path()).is_err());
+        assert!(t.elapsed() < RETRY_FOR * 5);
+        drop(held);
     }
 
     #[test]

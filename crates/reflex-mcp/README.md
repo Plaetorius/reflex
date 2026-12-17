@@ -71,7 +71,11 @@ the running `reflex_run` call then reports how it ended. A client's
   A confirmation is declined by the engine (`needs_confirmation`), a busy
   engine refuses (`refused`, "busy: ..."), and a request the user's own
   press replaced reports `stopped`. Another program already connected:
-  `engine_error`.
+  `engine_error`. The running engine sends nothing read from the screen,
+  the user's words or settings over its socket: the report's intended
+  line, steps, replies and question are fixed words ("A step (shown at the
+  keyboard).") and say only what kind of thing happened; a drawing request
+  is refused ("Drawing on screen is only available at the keyboard.").
 - Only one Reflex engine may act on this Mac (`engine.lock`). The engine
   that holds it opens the socket; an older engine without one makes
   `reflex serve` here refuse with `already_running`, and `reflex_run`

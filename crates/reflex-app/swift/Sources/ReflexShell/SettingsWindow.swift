@@ -83,6 +83,9 @@ final class SettingsModel: ObservableObject {
 
     /// "Microphone": the input devices listed now (MicMenu's items need
     /// the choice too), and the last choice kept on this Mac.
+    /// The running apps a note can be added for (read when the window
+    /// opens).
+    @Published var runningApps: [NoteableApp] = []
     /// The engine says hands-free listening is on now.
     @Published var listeningNow = false
     /// "Where data can go", from the engine's `destinations`; nil before.
@@ -247,6 +250,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         model.center.refresh()
         model.loginItem = LoginItem.state
         model.refreshMicrophones()
+        model.runningApps = RunningApps.list()
         model.now = Date()
         model.revision += 1
     }
@@ -303,12 +307,22 @@ struct SettingsView: View {
                 .padding(.top, 6)
             general
             engine
+            PlannerSection(settings: engineValues, change: { model.onChange($0) })
+            InstructionsSection(settings: engineValues, runningApps: model.runningApps,
+                                ownBundleId: Bundle.main.bundleIdentifier, appName: RunningApps.name,
+                                change: { model.onChange($0) })
             DestinationsSection(items: model.destinations)
             permissions
         }
         .padding(.horizontal, 28)
         .padding(.top, 34)
         .padding(.bottom, 24)
+    }
+
+    /// The engine's values shown now, or nil until it answers.
+    private var engineValues: EngineSettings? {
+        if case .ready(let s) = model.session.availability(now: model.now) { return s }
+        return nil
     }
 
     @ViewBuilder private var background: some View {

@@ -1841,9 +1841,8 @@ fn a_socket_request_that_needs_a_confirmation_is_declined_and_reported() {
     s.send(serde_json::json!({"type": "typed", "text": "send hello to maria garcia in fixture", "real": true}));
     let seen = s.until(&["final", "refused"]);
     assert!(
-        seen.iter()
-            .any(|v| v["type"] == "confirm_declined"
-                && !v["description"].as_str().unwrap().is_empty()),
+        seen.iter().any(|v| v["type"] == "confirm_declined"
+            && v["description"] == reflex_app::socket::TEXT_DECLINED),
         "{seen:?}"
     );
     assert!(!seen.iter().any(|v| v["type"] == "confirm"), "{seen:?}");
@@ -2140,6 +2139,91 @@ fn a_socket_request_is_stopped_when_its_connection_closes() {
             })
         ),
         "{seen:?}"
+    );
+    p.quit();
+}
+
+#[test]
+fn a_socket_request_to_draw_is_refused_and_no_screen_text_reaches_the_socket() {
+    let (p, _dir, path) = start_socket(ExecMode::Drive, true);
+    let mut s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    s.send(serde_json::json!({"type": "typed", "text": "circle the latest message", "real": true}));
+    let seen = s.until(&["final", "refused"]);
+    assert!(
+        seen.iter()
+            .any(|v| v["type"] == "reply"
+                && v["text"] == reflex_app::session::REMOTE_DRAWING_REFUSED),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|v| ["circle", "shape", "ask", "intended"]
+                .contains(&v["type"].as_str().unwrap_or(""))),
+        "{seen:?}"
+    );
+    let shell = p.finished();
+    assert!(
+        !shell
+            .iter()
+            .any(|m| matches!(m, Out::Circle { .. } | Out::Shape { .. })),
+        "nothing drawn: {shell:?}"
+    );
+    // A request that names a conversation: the shell sees the names, the
+    // socket only fixed words.
+    s.send(serde_json::json!({"type": "typed", "text": "open the fixture conversation with maria garcia"}));
+    let seen = s.until(&["final", "refused"]);
+    let shell = p.finished();
+    assert!(
+        shell
+            .iter()
+            .any(|m| encode(m).to_lowercase().contains("maria")),
+        "{shell:?}"
+    );
+    for v in &seen {
+        assert!(!v.to_string().to_lowercase().contains("maria"), "{v}");
+        assert!(!v.to_string().contains("fixture conversation"), "{v}");
+    }
+    assert!(seen.iter().any(|v| v["type"] == "step"), "{seen:?}");
+    p.quit();
+}
+
+#[test]
+fn get_settings_on_the_socket_keeps_instructions_notes_and_key_account_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    let path = dir.path().join(reflex_app::socket::SOCKET_NAME);
+    let mut i = info();
+    i.settings = Some(settings_host(&config));
+    i.socket = Some(reflex_app::socket::SocketConfig {
+        path: path.clone(),
+        allow_real: false,
+    });
+    let mut p = start_with(ExecMode::Drive, i);
+    p.until("hello", |_| true);
+    p.raw(r#"{"type":"set_setting","key":"instructions","value":"Always mention Project Falcon"}"#);
+    p.until("settings", |m| matches!(m, Out::Settings { .. }));
+    p.raw(r#"{"type":"set_setting","key":"app_note","value":{"bundle_id":"com.example.mail","text":"Falcon folder"}}"#);
+    let shell = settings_of(&p.until("settings", |m| matches!(m, Out::Settings { .. })));
+    assert!(shell.instructions.as_deref().unwrap().contains("Falcon"));
+    assert!(!shell.app_notes.as_ref().unwrap().is_empty());
+    assert!(!shell.openai.as_ref().unwrap().key_account.is_empty());
+    let mut s = SocketPeer::connect(&path);
+    socket_hello(&s);
+    s.send(serde_json::json!({"type": "get_settings"}));
+    let r = s.next();
+    assert_eq!(r["type"], "settings", "{r}");
+    let line = r.to_string();
+    assert!(!line.contains("Falcon"), "{line}");
+    assert!(
+        !line.contains("instructions") && !line.contains("app_notes"),
+        "{line}"
+    );
+    assert_eq!(r["settings"]["openai"]["key_account"], "", "{line}");
+    assert_eq!(
+        r["settings"]["keep_audio"], false,
+        "the rest is there: {line}"
     );
     p.quit();
 }

@@ -1015,3 +1015,76 @@ fn not_found_says_where_it_looked_and_for_what() {
         "{last}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Requests from another program (the engine socket)
+// ---------------------------------------------------------------------------
+
+fn remote(text: &str) -> Input {
+    Input::Remote(reflex_app::events::RemoteRequest {
+        what: reflex_app::events::RemoteWhat::Text(text.into()),
+        real: true,
+        refused: Arc::new(|_| {}),
+        withdrawn: Arc::default(),
+        started: Arc::new(|| {}),
+        declined: Arc::new(|_, _| {}),
+    })
+}
+
+fn total_snapshots(h: &H) -> usize {
+    h.world.snapshots.lock().unwrap().len()
+}
+
+#[test]
+fn a_socket_request_never_draws_or_reads_the_screen() {
+    use reflex_app::session::REMOTE_DRAWING_REFUSED;
+    for text in [
+        "Circle around my latest T3 message.",
+        "circle the latest message",
+        "draw around the send button",
+        "draw a box around the send button",
+        "draw an arrow to the archive button",
+        "where is the send button",
+    ] {
+        let mut h = harness(ExecMode::Background, false, HOLD_MS);
+        chat_in_front(&h);
+        h.session.handle(remote(text));
+        assert_eq!(total_snapshots(&h), 0, "{text}: no tree read");
+        assert_eq!(h.frames.reads(), 0, "{text}: no frame read");
+        assert!(h.circles().is_empty(), "{text}");
+        assert!(
+            !h.all().iter().any(|e| matches!(
+                e,
+                UiEvent::Shape { .. } | UiEvent::Intended(_) | UiEvent::Ask(_)
+            )),
+            "{text}: {:?}",
+            h.all()
+        );
+        assert_eq!(
+            h.replies(),
+            vec![REMOTE_DRAWING_REFUSED.to_owned()],
+            "{text}"
+        );
+        assert_eq!(
+            h.recorder.requests()[0].outcome.as_deref(),
+            Some("refused_by_gate"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_socket_request_never_answers_the_users_which_one() {
+    let mut h = harness(ExecMode::Background, false, HOLD_MS);
+    h.typed("draw around the archive button");
+    h.clear();
+    h.session.handle(remote("the second one"));
+    assert!(h.circles().is_empty(), "{:?}", h.all());
+    // The user's question is still open: their own answer draws.
+    h.clear();
+    h.typed("the second one");
+    assert_eq!(
+        h.circles()[0],
+        circle(f(100.0, 600.0, 80.0, 24.0), "Archive")
+    );
+}

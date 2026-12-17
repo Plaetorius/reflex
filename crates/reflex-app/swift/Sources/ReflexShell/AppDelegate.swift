@@ -60,6 +60,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Hands-free listening is on now (the engine's `listening`).
     private var handsFreeListening = false
     private var muteItem: NSMenuItem!
+    /// "Which one? 1. … 2. …": the choices as rows to click.
+    private let choicesPanel = ChoicesPanel()
+    private var choicePrompt = ChoicePrompt()
+    private var choiceTimer: Timer?
+    /// The last speech status, for what changed.
+    private var speechInfo: SpeechInfo?
+    /// "Restart Reflex", shown while speech is off for good.
+    private var restartAppItem: NSMenuItem!
     /// Replies read aloud (off unless turned on in Settings).
     private var replySpeech = ReplySpeech()
     private let voice = ReplyVoice()
@@ -141,7 +149,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The panel calls this only after it is closed and no longer key.
         typePanel.send = { [weak self] m in
             self?.endCircle(on: m)
+            if ChoicePrompt.ends(m) { self?.dismissChoices() }
             self?.engine?.send(m)
+        }
+        // A click on a choice answers as typing its number would.
+        choicesPanel.onChoose = { [weak self] i in
+            guard let self, self.engineUp, let m = self.choicePrompt.choices?.answer(i) else { return }
+            self.send(m)
         }
         typePanel.onRestart = { [weak self] in self?.startEngine() }
         typePanel.ballLocation = { [weak self] in self?.ghost.ballLocation }
@@ -320,6 +334,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         realItem = item("Real input", #selector(chooseReal))
         restartItem = item("Restart engine", #selector(restartEngine))
         restartItem.isHidden = true
+        restartAppItem = item(SpeechStatusLine.restartTitle, #selector(restartApp))
+        restartAppItem.isHidden = true
         typeItem = item("Type a request…", #selector(typeRequest))
         pillItem = item("Show request pill", #selector(togglePill))
         muteItem = item(SettingsText.muteTitle, #selector(toggleMute))
@@ -331,7 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         talkItem.isHidden = true
         menu.delegate = self
         for i in [
-            stateItem, permissionItem!, speechItem, talkItem, noteItem, shortcutItem, restartItem!, .separator(),
+            stateItem, permissionItem!, speechItem, restartAppItem!, talkItem, noteItem, shortcutItem, restartItem!, .separator(),
             dryItem!, realItem!, .separator(),
             typeItem!, pillItem!, muteItem!,
             item("Stop", #selector(stopRequest)),
@@ -446,6 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Sends to the engine and keeps the kind for diagnostics.
     private func send(_ m: ShellMessage) {
         endCircle(on: m)
+        if ChoicePrompt.ends(m) { dismissChoices() }
         diagnostics.sent(m, at: Date())
         engine?.send(m)
     }
@@ -567,7 +584,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         button.title = ""
         button.imagePosition = .imageOnly
-        let tip = MenuBarLook.toolTip(dryRun: mode == .dryRun, listening: hearing, engineUp: engineUp, muted: micMuted)
+        var tip = MenuBarLook.toolTip(dryRun: mode == .dryRun, listening: hearing, engineUp: engineUp, muted: micMuted)
+        if engineUp, let note = SpeechStatusLine.menuBarNote(speechInfo) { tip += ", \(note)" }
         button.setAccessibilityLabel(tip)
         button.toolTip = tip
         muteItem?.state = micMuted ? .on : .off
@@ -636,6 +654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private func run(_ a: LineAction) {
         if a == .openReflexSettings { return openSettings() }
+        if a == .restartReflex { return relaunch() }
         if let url = URL(string: a.url) { NSWorkspace.shared.open(url) }
     }
     @objc private func showOnboarding() { onboarding.showFromStart() }
@@ -773,6 +792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         typePanel.setHandsFreeListening(false)
         settingsWindow.setListening(false)
         shapes.clear()
+        dismissChoices()
         talkSent = false  // nothing to close: the engine is gone
         talkKey?.stop()
         talkKey = nil
@@ -807,6 +827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             applyCircle(circleShow.clear())
             shapes.clear()
         }
+        if ChoicePrompt.ends(m) { dismissChoices() }
         switch m {
         case .hello(let h):
             guard h.protocolVersion == supportedProtocol else {
@@ -883,7 +904,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastTranscript = text
             show(display.heard(text, parts: parts))
         case .intended(let t): show(display.intendedOutcome(t))
-        case .ask(let t): show(display.ask(t))
+        case .ask(let t):
+            show(display.ask(t))
+            choicePrompt.ask(t, now: Date().timeIntervalSinceReferenceDate)
+            showChoices()
         case .reply(let r):
             // An answer, in the grown pill; read aloud only with the
             // setting on and the engine's `speak`.
@@ -1116,10 +1140,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showSpeech(_ sp: SpeechInfo) {
+        let previous = speechInfo
+        speechInfo = sp
         speechState = sp.state
         speechLine = sp.line
         speechItem.title = sp.line
         speechItem.isHidden = sp.line.isEmpty
+        restartAppItem?.isHidden = !SpeechStatusLine.offersRestart(sp)
+        // Restarting, ready again, off: on the pill too.
+        if let l = SpeechStatusLine.pillLine(sp, previous: previous) {
+            show(display.speech(l.text, style: l.style, action: l.action))
+        }
+        refreshTitle()
+    }
+
+    @objc private func restartApp() { relaunch() }
+
+    /// The rows for a numbered question, above the pill.
+    private func showChoices() {
+        choiceTimer?.invalidate()
+        choiceTimer = nil
+        guard let c = choicePrompt.choices, let deadline = choicePrompt.deadline else {
+            choicesPanel.hide()
+            return
+        }
+        choicesPanel.show(c, above: typePanel.pillScreenFrame)
+        let wait = max(deadline - Date().timeIntervalSinceReferenceDate, 0) + 0.02
+        choiceTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if self.choicePrompt.tick(now: Date().timeIntervalSinceReferenceDate) { self.showChoices() }
+        }
+    }
+
+    private func dismissChoices() {
+        guard choicePrompt.choices != nil else { return }
+        choicePrompt.dismiss()
+        showChoices()
     }
 
     private func showSpend(_ line: String?) {

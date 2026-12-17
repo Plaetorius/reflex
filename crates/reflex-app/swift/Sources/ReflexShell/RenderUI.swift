@@ -97,6 +97,13 @@ enum RenderUI {
                 ("listening-partial", false, "", line("", .listening, said: Said("switch")), false, .real, nil),
                 ("heard", false, "", line("", said: Said("switch back")), false, .real, nil),
                 ("speech-loading", false, "", line(RequestDisplay.speechLoadingText, .progress), false, .real, nil),
+                ("speech-restarting", false, "",
+                 line("Speech: restarting (the speech helper stopped; attempt 2 of 3)", .progress), false, .real, nil),
+                ("speech-ready-again", false, "", line("Speech is ready again.", .success), false, .real, nil),
+                ("speech-off", false, "",
+                 DisplayLine(text: "Speech: off (the speech helper stopped 3 times); typing works. Click to restart Reflex.",
+                             style: .failure, hideAfter: nil, action: .restartReflex), false, .real, nil),
+                ("which-one", false, "", line("Which one? 1. Archive (Inbox) or 2. Archive (Drafts)?"), false, .real, nil),
                 ("confirm-long", false, "", nil, false, .real,
                  ("Send the message \u{201C}Running ten minutes late, start without me and I will catch up\u{201D} to Alex in Messages?",
                   ConfirmPrompt.detail(["declared:send", "irreversible", "contacts a person", "first time for this app"]), 0.9)),
@@ -221,6 +228,16 @@ enum RenderUI {
                              to: dir.appendingPathComponent(name)) { written += 1 }
                 }
             }
+            // "Which one?": the numbered choices as rows above the pill.
+            for (label, text) in [("two", "Which one? 1. Archive (Inbox) or 2. Archive (Drafts)?"),
+                                  ("three", "Which one? 1. Send, 2. Send Later or 3. Send and Archive, then close?")] {
+                if let c = AskChoices.parse(text) {
+                    let v = ChoicesPanel.card(c) { _ in }
+                    let name = "choices-\(label)-\(schemeName).png"
+                    if write(view: v, appearance: appearance, dark: scheme == .dark,
+                             to: dir.appendingPathComponent(name)) { written += 1 }
+                }
+            }
             // The pill's face muted, and listening hands-free.
             for (label, muted, handsFree) in [("muted", true, false), ("hands-free", false, true)] {
                 let panel = TypePanel(renderMode: true)
@@ -288,6 +305,45 @@ enum RenderUI {
             row(HandsFreeRow(on: false, listening: false, muted: false, set: { _ in }), "hands-free-off")
             row(HandsFreeRow(on: true, listening: true, muted: false, set: { _ in }), "hands-free-listening")
             row(HandsFreeRow(on: true, listening: false, muted: true, set: { _ in }), "hands-free-muted")
+            let base = EngineSettings(keepAudio: false, logText: true, menusEnabled: true, fallbackEnabled: true,
+                                      confirmCountdownMs: 8000)
+            func planner(_ p: FallbackProvider, _ o: OpenAIServer?) -> EngineSettings {
+                var s = base
+                s.fallbackProvider = p
+                s.openai = o
+                return s
+            }
+            let localServer = OpenAIServer(label: "lm-studio", baseURL: "http://localhost:1234/v1", model: "qwen3-8b",
+                                           local: true, keyAccount: "openai-compatible.lm-studio")
+            let cloudServer = OpenAIServer(label: "my-cloud", baseURL: "https://api.example.com/v1", model: "planner-large",
+                                           output: .tools, inputUsdPerMtok: 0.5, outputUsdPerMtok: 1.5, local: false,
+                                           keyAccount: "openai-compatible.my-cloud")
+            var oldBuild = cloudServer
+            oldBuild.builtIn = false
+            row(PlannerSection(settings: planner(.none, localServer), change: { _ in }), "planner-off")
+            row(PlannerSection(settings: planner(.anthropic, localServer), change: { _ in }), "planner-anthropic")
+            row(PlannerSection(settings: planner(.openaiCompatible, localServer), change: { _ in }), "planner-local")
+            row(PlannerSection(settings: planner(.openaiCompatible, cloudServer), change: { _ in }), "planner-cloud")
+            row(PlannerSection(settings: planner(.openaiCompatible, oldBuild), change: { _ in }), "planner-not-built-in")
+            row(PlannerSection(settings: nil, change: { _ in }), "planner-unknown")
+            var withNotes = base
+            withNotes.instructions = "Prefer keyboard shortcuts. In Mail, never send without a subject."
+            withNotes.appNotes = ["com.apple.mail": "The Archive button is in the toolbar.",
+                                  "com.apple.Notes": "My notes are in the Work folder."]
+            withNotes.planMemory = false
+            let apps = [NoteableApp(bundleId: "com.apple.Safari", name: "Safari"),
+                        NoteableApp(bundleId: "com.apple.Notes", name: "Notes")]
+            let names = ["com.apple.mail": "Mail", "com.apple.Notes": "Notes"]
+            row(InstructionsSection(settings: withNotes, runningApps: apps, ownBundleId: nil,
+                                    appName: { names[$0] }, change: { _ in }), "instructions")
+            var empty = base
+            empty.instructions = ""
+            empty.appNotes = [:]
+            empty.planMemory = true
+            row(InstructionsSection(settings: empty, runningApps: apps, ownBundleId: nil,
+                                    appName: { names[$0] }, change: { _ in }), "instructions-empty")
+            row(InstructionsSection(settings: nil, runningApps: [], ownBundleId: nil,
+                                    appName: { _ in nil }, change: { _ in }), "instructions-unknown")
             row(DestinationsSection(items: nil), "destinations-unknown")
             row(DestinationsSection(items: []), "destinations-empty")
             row(DestinationsSection(items: [

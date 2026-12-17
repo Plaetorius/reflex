@@ -1296,8 +1296,14 @@ starting a second one. It is removed when the engine ends.
 - A confirmation for it is never shown and never answered from the socket:
   the session itself declines every question while a socket request runs
   (whatever the socket's bookkeeping says), never uses a remembered yes for
-  it, and the connection gets `confirm_declined` (`description`,
-  `reasons`), the shell a notice.
+  it, and the connection gets `confirm_declined` (`description` always
+  the fixed words "A step that needs the user's confirmation.", `reasons`
+  gate codes only: the user's own danger words become `extra`, anything
+  that is not a code `other`), the shell a notice with the step.
+- A drawing or "where is" request from it never runs: before any tree or
+  frame is read, it gets the reply "Drawing on screen is only available at
+  the keyboard." (outcome `refused_by_gate`), nothing is drawn, and the
+  user's "Which one?" is neither answered nor lost.
 - It never replaces what the user does: it is `refused` ("busy: ...")
   while the talk key is held, a press or hands-free utterance is in
   progress, a prompt is open, a request runs or a user input is still
@@ -1312,7 +1318,23 @@ What the connection receives, one JSON object per line: `hello`
 moment the session begins that very request to its final status (`done`, `failed`,
 `stopped`, `idle`), or one `refused` (`message`), or `replaced`
 (`message`); `settings`; `error` (`message`). The shell sees the socket's
-requests too.
+requests too, in full.
+
+No text read from the screen, said or typed by the user, or kept in the
+settings ever reaches the connection (`socket::for_socket`): a request's
+messages carry fixed words only.
+
+| Message | What the socket gets |
+|---|---|
+| `status` | `state`, `ms`, `dry_run`; `line` fixed per state ("Done (details at the keyboard).", "Dry run: nothing was done ...", "Failed ...", "Stopped.", "Nothing was done."); `reason` only when it is an outcome kind |
+| `intended`, `step`, `ask` | fixed words ("Reflex chose what to do ...", "A step ...", "Reflex asked for a missing detail ...") |
+| `reply` | "Reflex answered at the keyboard.", unless it is a fixed reply (the drawing refusal) |
+| `error` | fixed words |
+| `mode`, `bye` | as they are |
+| everything else | withheld: `notice`, `heard`, `partial`, `corrected`, `spend`, `settings`, prompts, drawings, pointers, annotations, speech, permissions, destinations, practice |
+
+`get_settings` answers without `instructions`, `app_notes` and the key's
+Keychain account (`openai.key_account` empty).
 
 ### One engine at a time
 
@@ -1325,6 +1347,13 @@ a crash included. A second one refuses before anything is loaded:
 acting on this Mac (process N); quit it first`, exit code 75. Dry runs
 (`reflex run` without `--real`), the fixture target and the other commands
 take no lock.
+
+A held lock is tried again for up to 200 ms (`RETRY_FOR`) before the start
+is refused: a lock just let go can outlive its holder for an instant, while
+a child it was starting still holds a copy of the descriptor (until the
+child runs its program, which closes it). Without the retry, a restart right
+after a quit could be refused; the lock tests failed about 1 run in 17 that
+way when the child-spawning test overlapped the re-acquire.
 
 ### Barge-in
 

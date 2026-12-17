@@ -93,10 +93,9 @@ pub(crate) fn forward(tap: &Tap, m: &Out) {
     if !turn.started {
         return;
     }
-    if matches!(m, Out::Confirm { .. } | Out::ConfirmClosed { .. }) {
-        return;
+    if let Some(out) = for_socket(m) {
+        let _ = turn.tx.send(encode(&out));
     }
-    let _ = turn.tx.send(encode(m));
     if let Out::Status { state, .. } = m {
         if matches!(
             state,
@@ -107,21 +106,156 @@ pub(crate) fn forward(tap: &Tap, m: &Out) {
     }
 }
 
+/// The line of a status sent to the socket: fixed words per state.
+pub const LINE_DONE: &str = "Done (details at the keyboard).";
+/// The line of a dry run's `done` sent to the socket.
+pub const LINE_DRY_RUN: &str = "Dry run: nothing was done (details at the keyboard).";
+/// The line of a `failed` sent to the socket.
+pub const LINE_FAILED: &str = "Failed (details at the keyboard).";
+/// The line of a `stopped` sent to the socket.
+pub const LINE_STOPPED: &str = "Stopped.";
+/// The line of an `idle` (nothing done) sent to the socket.
+pub const LINE_IDLE: &str = "Nothing was done.";
+/// The text of every `intended` sent to the socket.
+pub const TEXT_INTENDED: &str = "Reflex chose what to do (shown at the keyboard).";
+/// The text of every `step` sent to the socket.
+pub const TEXT_STEP: &str = "A step (shown at the keyboard).";
+/// The text of every `ask` sent to the socket.
+pub const TEXT_ASK: &str = "Reflex asked for a missing detail (answer it at the keyboard).";
+/// The text of a `reply` sent to the socket, unless it is a fixed reply
+/// ([`FIXED_REPLIES`]).
+pub const TEXT_REPLY: &str = "Reflex answered at the keyboard.";
+/// The message of an `error` sent to the socket.
+pub const TEXT_ERROR: &str = "The engine reported an error (shown at the keyboard).";
+/// The description of every `confirm_declined` sent to the socket.
+pub const TEXT_DECLINED: &str = "A step that needs the user's confirmation.";
+/// Replies whose words are fixed (no screen, request or user text): sent
+/// as they are.
+pub const FIXED_REPLIES: &[&str] = &[crate::session::REMOTE_DRAWING_REFUSED];
+
+/// What the socket gets of a session message: only fixed words, never
+/// text read from the screen, the user's words or settings. A window title,
+/// an element's label, an app note, a question with a slot, a "not found …
+/// I looked for" line or the user's last action never leave the engine
+/// this way. `None`: withheld.
+pub(crate) fn for_socket(m: &Out) -> Option<Out> {
+    Some(match m {
+        Out::Status {
+            state,
+            ms,
+            dry_run,
+            reason,
+            ..
+        } => {
+            let line = match state {
+                State::Done if *dry_run => LINE_DRY_RUN,
+                State::Done => LINE_DONE,
+                State::Failed => LINE_FAILED,
+                State::Stopped => LINE_STOPPED,
+                State::Idle => LINE_IDLE,
+                _ => "",
+            };
+            Out::Status {
+                state: *state,
+                line: line.to_owned(),
+                ms: *ms,
+                dry_run: *dry_run,
+                // A reason is free text unless it is an outcome kind.
+                reason: reason
+                    .as_deref()
+                    .filter(|r| crate::outcome::ALL.contains(r))
+                    .map(str::to_owned),
+            }
+        }
+        Out::Intended { .. } => Out::Intended {
+            text: TEXT_INTENDED.into(),
+        },
+        Out::Step { .. } => Out::Step {
+            text: TEXT_STEP.into(),
+        },
+        Out::Ask { .. } => Out::Ask {
+            text: TEXT_ASK.into(),
+        },
+        Out::Reply { id, text, speak } => Out::Reply {
+            id: *id,
+            text: if FIXED_REPLIES.contains(&text.as_str()) {
+                text.clone()
+            } else {
+                TEXT_REPLY.into()
+            },
+            speak: *speak,
+        },
+        Out::Error { .. } => Out::Error {
+            message: TEXT_ERROR.into(),
+        },
+        Out::Mode { mode } => Out::Mode { mode: *mode },
+        Out::Bye => Out::Bye,
+        // Everything else is withheld: notices (a declined step's
+        // description, app and window names), what was heard, settings,
+        // drawings, pointers and annotations (element labels and frames),
+        // prompts, spend, permissions, speech, destinations, practice.
+        _ => return None,
+    })
+}
+
+/// A confirmation's reasons as the socket gets them: gate codes only
+/// (`word:send`, `submit:unknown-effect`); the user's own danger words
+/// become `extra`, anything else `other`.
+pub(crate) fn socket_reasons(reasons: &[String]) -> Vec<String> {
+    let code = |r: &str| {
+        !r.is_empty()
+            && r.len() <= 40
+            && r.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.:-".contains(&b))
+    };
+    let mut out: Vec<String> = Vec::new();
+    for r in reasons {
+        let r = if r.starts_with("extra:") {
+            "extra"
+        } else if code(r) {
+            r.as_str()
+        } else {
+            "other"
+        };
+        if !out.iter().any(|o| o == r) {
+            out.push(r.to_owned());
+        }
+    }
+    out
+}
+
+/// The `confirm_declined` line the socket gets: fixed words and gate codes.
+fn declined_line(reasons: &[String]) -> String {
+    json!({
+        "type": "confirm_declined",
+        "description": TEXT_DECLINED,
+        "reasons": socket_reasons(reasons),
+    })
+    .to_string()
+}
+
+/// The settings the socket gets: without the planner's custom
+/// instructions, the app notes or the Keychain account of a key.
+pub(crate) fn socket_settings(
+    mut s: crate::protocol::SettingsInfo,
+) -> crate::protocol::SettingsInfo {
+    s.instructions = None;
+    s.app_notes = None;
+    if let Some(o) = s.openai.as_mut() {
+        o.key_account.clear();
+    }
+    s
+}
+
 /// A confirmation asked while the socket's request runs: true when it is
-/// the socket's (the caller declines it at once); the connection is told.
-pub(crate) fn decline(tap: &Tap, description: &str, reasons: &[String]) -> bool {
+/// the socket's (the caller declines it at once); the connection is told,
+/// without the step's description.
+pub(crate) fn decline(tap: &Tap, _description: &str, reasons: &[String]) -> bool {
     let guard = lock_tap(tap);
     let Some(turn) = guard.as_ref() else {
         return false;
     };
-    let _ = turn.tx.send(
-        json!({
-            "type": "confirm_declined",
-            "description": description,
-            "reasons": reasons,
-        })
-        .to_string(),
-    );
+    let _ = turn.tx.send(declined_line(reasons));
     true
 }
 
@@ -419,7 +553,7 @@ fn handle(
             let guard = hooks.settings.lock().unwrap_or_else(|e| e.into_inner());
             return Some(match guard.as_ref() {
                 Some(h) => encode(&Out::Settings {
-                    settings: h.snapshot(),
+                    settings: socket_settings(h.snapshot()),
                 }),
                 None => error("get_settings: this engine has no settings"),
             });
@@ -480,15 +614,8 @@ fn handle(
     let started: Arc<dyn Fn() + Send + Sync> = Arc::new(move || mark_started(&tap, turn));
     let back = tx.clone();
     let declined: crate::session::DeclineReport =
-        Arc::new(move |description: String, reasons: Vec<String>| {
-            let _ = back.send(
-                json!({
-                    "type": "confirm_declined",
-                    "description": description,
-                    "reasons": reasons,
-                })
-                .to_string(),
-            );
+        Arc::new(move |_description: String, reasons: Vec<String>| {
+            let _ = back.send(declined_line(&reasons));
         });
     let (tap, back) = (hooks.tap.clone(), tx.clone());
     let refused_cb: crate::events::Refused = Arc::new(move |why: String| {
@@ -577,17 +704,19 @@ mod tests {
                 countdown_ms: 1,
             },
         );
-        forward(&tap, &Out::Notice { text: "new".into() });
+        forward(&tap, &Out::Step { text: "new".into() });
         forward(&tap, &status(State::Done));
         forward(
             &tap,
-            &Out::Notice {
+            &Out::Step {
                 text: "after".into(),
             },
         );
         let got: Vec<String> = rx.try_iter().collect();
         assert_eq!(got.len(), 3, "{got:?}");
-        assert!(got[0].contains("working") && got[1].contains("new") && got[2].contains("done"));
+        assert!(
+            got[0].contains("working") && got[1].contains(TEXT_STEP) && got[2].contains("done")
+        );
         assert!(tap.lock().unwrap().is_none(), "the turn ended");
     }
 
@@ -600,9 +729,167 @@ mod tests {
         assert!(tap.lock().unwrap().is_none());
         let got: Vec<String> = rx.try_iter().collect();
         assert!(got[0].contains("confirm_declined") && got[0].contains("irreversible"));
+        assert!(!got[0].contains("send a message"), "{}", got[0]);
         assert!(got[1].contains("replaced"));
         // No turn: nothing is declined for the socket.
         assert!(!decline(&tap, "send a message", &[]));
+    }
+
+    /// Text read from the screen, the user's words or settings, in every
+    /// message that carries text.
+    const SECRET: &str = "Quarterly numbers - Private";
+
+    #[test]
+    fn no_screen_or_user_text_reaches_the_socket() {
+        use crate::protocol::Mode;
+        let carrying = [
+            Out::Status {
+                state: State::Failed,
+                line: format!("Failed: I can't find {SECRET}"),
+                ms: None,
+                dry_run: false,
+                reason: Some(format!("I looked in {SECRET} for: x")),
+            },
+            Out::Status {
+                state: State::Done,
+                line: format!("Dry run: {SECRET} (not done)"),
+                ms: Some(12),
+                dry_run: true,
+                reason: None,
+            },
+            Out::Intended {
+                text: SECRET.into(),
+            },
+            Out::Step {
+                text: format!("would click {SECRET}"),
+            },
+            Out::Ask {
+                text: format!("Which one? 1. {SECRET} or 2. x?"),
+            },
+            Out::Reply {
+                id: 3,
+                text: format!("The app in front is {SECRET}"),
+                speak: true,
+            },
+            Out::Error {
+                message: SECRET.into(),
+            },
+        ];
+        for m in &carrying {
+            let out = for_socket(m).expect("replaced, not withheld");
+            let line = encode(&out);
+            assert!(!line.contains("Quarterly"), "{line}");
+        }
+        let withheld = [
+            Out::Notice {
+                text: format!("declined for another program: {SECRET}"),
+            },
+            Out::Heard {
+                text: SECRET.into(),
+                parts: vec![],
+            },
+            Out::Partial {
+                text: SECRET.into(),
+            },
+            Out::Spend {
+                line: SECRET.into(),
+            },
+            Out::Settings {
+                settings: crate::protocol::SettingsInfo {
+                    instructions: Some(SECRET.into()),
+                    ..Default::default()
+                },
+            },
+            Out::Confirm {
+                id: 1,
+                description: SECRET.into(),
+                reasons: vec![],
+                countdown_ms: 1,
+            },
+        ];
+        for m in &withheld {
+            assert_eq!(for_socket(m), None, "{m:?}");
+        }
+        // Fixed words pass: an outcome kind, the drawing refusal, the mode.
+        let failed = Out::Status {
+            state: State::Failed,
+            line: "x".into(),
+            ms: None,
+            dry_run: false,
+            reason: Some(crate::outcome::NO_MATCH.into()),
+        };
+        assert_eq!(
+            for_socket(&failed),
+            Some(Out::Status {
+                state: State::Failed,
+                line: LINE_FAILED.into(),
+                ms: None,
+                dry_run: false,
+                reason: Some(crate::outcome::NO_MATCH.into()),
+            })
+        );
+        let refusal = Out::Reply {
+            id: 1,
+            text: crate::session::REMOTE_DRAWING_REFUSED.into(),
+            speak: true,
+        };
+        assert_eq!(for_socket(&refusal), Some(refusal.clone()));
+        let mode = Out::Mode { mode: Mode::DryRun };
+        assert_eq!(for_socket(&mode), Some(mode.clone()));
+    }
+
+    #[test]
+    fn a_declined_step_reaches_the_socket_as_gate_codes_only() {
+        let reasons: Vec<String> = [
+            "word:send",
+            "submit:unknown-effect",
+            "extra:quarterly",
+            "a model suggested this routine",
+            "word:send",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            socket_reasons(&reasons),
+            vec!["word:send", "submit:unknown-effect", "extra", "other"]
+        );
+        let line = declined_line(&reasons);
+        assert!(
+            line.contains(TEXT_DECLINED) && !line.contains("quarterly"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn settings_for_the_socket_keep_no_instructions_notes_or_key_account() {
+        let s = crate::protocol::SettingsInfo {
+            instructions: Some(SECRET.into()),
+            app_notes: Some([("com.example.mail".to_owned(), SECRET.to_owned())].into()),
+            openai: Some(crate::protocol::OpenAiInfo {
+                label: "Local".into(),
+                base_url: "http://127.0.0.1:1234/v1".into(),
+                model: "m".into(),
+                output: "lines".into(),
+                input_usd_per_mtok: None,
+                output_usd_per_mtok: None,
+                local: true,
+                key_account: "someone@example.com".into(),
+                built_in: true,
+            }),
+            keep_audio: true,
+            ..Default::default()
+        };
+        let out = socket_settings(s);
+        assert_eq!(out.instructions, None);
+        assert_eq!(out.app_notes, None);
+        assert_eq!(out.openai.as_ref().unwrap().key_account, "");
+        assert!(out.keep_audio, "the rest is kept");
+        let line = encode(&Out::Settings { settings: out });
+        assert!(
+            !line.contains("Quarterly") && !line.contains("example.com"),
+            "{line}"
+        );
     }
 
     #[test]

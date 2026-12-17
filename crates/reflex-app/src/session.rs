@@ -272,6 +272,10 @@ pub const SAY_AGAIN: &str = "say that again";
 /// The most phrases the recognizer is given.
 pub const MAX_PHRASES: usize = 2000;
 
+/// The reply to a drawing or "where is" request from the engine socket:
+/// it never runs (no tree is read, nothing is drawn).
+pub const REMOTE_DRAWING_REFUSED: &str = "Drawing on screen is only available at the keyboard.";
+
 /// The phrasings of a generated open or quit routine said most, in order:
 /// every app's "open X" before any app's "quit X", and so on, the bare
 /// name (`None`) last; the other phrasings ("launch X") after them all. So
@@ -3207,6 +3211,22 @@ impl Session {
     /// and never sent to the fallback. True when it was.
     fn try_locate(&mut self, req: &mut Request) -> bool {
         use crate::locate::{parse_locate, pick_answer};
+        if req.remote {
+            // Another program never reads the screen through a drawing: no
+            // tree is read, nothing is drawn, and the user's "Which one?"
+            // is neither answered nor lost.
+            let drawing = crate::shapes::parse_drawing(&req.text).is_some()
+                || parse_locate(&req.text).is_some();
+            if drawing {
+                self.locate_reply(
+                    req,
+                    None,
+                    REMOTE_DRAWING_REFUSED.to_owned(),
+                    crate::outcome::REFUSED_BY_GATE,
+                );
+            }
+            return drawing;
+        }
         if let Some(drawing) = crate::shapes::parse_drawing(&req.text) {
             self.locate_ask = None;
             self.draw_shapes(req, drawing);

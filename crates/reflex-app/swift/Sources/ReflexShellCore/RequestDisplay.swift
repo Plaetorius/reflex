@@ -39,12 +39,14 @@ public enum LineAction: Equatable, Sendable {
     case openMicrophoneSettings
     /// Reflex's own Settings window (no URL: the shell opens it).
     case openReflexSettings
+    /// Quit and open Reflex again (speech off until it restarts).
+    case restartReflex
 
     /// The System Settings page to open; empty for Reflex's own Settings.
     public var url: String {
         switch self {
         case .openMicrophoneSettings: return "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-        case .openReflexSettings: return ""
+        case .openReflexSettings, .restartReflex: return ""
         }
     }
 
@@ -53,6 +55,7 @@ public enum LineAction: Equatable, Sendable {
         switch self {
         case .openMicrophoneSettings: return "Click to open Microphone settings."
         case .openReflexSettings: return "Click to open Reflex Settings."
+        case .restartReflex: return "Click to restart Reflex."
         }
     }
 }
@@ -385,6 +388,19 @@ public struct RequestDisplay: Equatable, Sendable {
     /// A shell-side line (permission guidance, engine stopped).
     public mutating func say(_ text: String, stays: Bool = false) -> DisplayLine {
         show(text, .normal, stays ? max(linger * 3, 8) : linger)
+    }
+
+    /// The speech helper's status changed (SpeechStatusLine): restarting
+    /// shows while it lasts, ready again briefly, off stays longer and
+    /// offers a restart on a click. It does not touch a request's words.
+    public mutating func speech(_ text: String, style: LineStyle, action: LineAction?) -> DisplayLine {
+        let after: Double
+        switch style {
+        case .failure: after = max(linger * 4, 10)
+        case .progress: after = max(linger * 3, 8)
+        default: after = linger
+        }
+        return show(text, style, busy && style != .failure ? nil : after, action: action)
     }
 
     /// Reflex was opened again while running (Finder, Dock, Spotlight):

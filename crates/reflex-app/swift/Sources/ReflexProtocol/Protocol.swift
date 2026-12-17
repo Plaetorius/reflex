@@ -143,6 +143,18 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
     /// Hands-free listening (`hands_free`): acts only on speech that starts
     /// with "Reflex"; nil from an engine that does not say.
     public var handsFree: Bool?
+    /// The planner's custom instructions (`instructions`, at most 1024
+    /// bytes); nil from an engine that does not say.
+    public var instructions: String?
+    /// The planner's note per app, by bundle id (`app_notes`).
+    public var appNotes: [String: String]?
+    /// The planner sees the last few requests (`plan_memory`).
+    public var planMemory: Bool?
+    /// Who plans when no routine fits (`fallback_provider`); nil from an
+    /// engine that does not say, or a provider this shell does not know.
+    public var fallbackProvider: FallbackProvider?
+    /// The OpenAI-compatible server (`openai`).
+    public var openai: OpenAIServer?
     /// How many voice recordings are kept on this Mac.
     public var recordings: UInt64?
     public var spendTodayUsd: Double?
@@ -165,6 +177,11 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case micDevice = "mic_device"
         case micMuted = "mic_muted"
         case handsFree = "hands_free"
+        case instructions
+        case appNotes = "app_notes"
+        case planMemory = "plan_memory"
+        case fallbackProvider = "fallback_provider"
+        case openai
         case recordings
         case spendTodayUsd = "spend_today_usd"
         case spendMonthUsd = "spend_month_usd"
@@ -174,7 +191,9 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
                 confirmCountdownMs: UInt64, showCursor: Bool? = nil, speedMode: SpeedMode? = nil,
                 backgroundMode: Bool? = nil, learnEnabled: Bool? = nil, tier2Enabled: Bool? = nil,
                 showMe: Bool? = nil, soundMatchEnabled: Bool? = nil, actEarly: Bool? = nil,
-                micDevice: String? = nil, micMuted: Bool? = nil, handsFree: Bool? = nil, recordings: UInt64? = nil,
+                micDevice: String? = nil, micMuted: Bool? = nil, handsFree: Bool? = nil,
+                instructions: String? = nil, appNotes: [String: String]? = nil, planMemory: Bool? = nil,
+                fallbackProvider: FallbackProvider? = nil, openai: OpenAIServer? = nil, recordings: UInt64? = nil,
                 spendTodayUsd: Double? = nil, spendMonthUsd: Double? = nil) {
         self.showCursor = showCursor
         self.speedMode = speedMode
@@ -187,6 +206,11 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         self.micDevice = micDevice
         self.micMuted = micMuted
         self.handsFree = handsFree
+        self.instructions = instructions
+        self.appNotes = appNotes
+        self.planMemory = planMemory
+        self.fallbackProvider = fallbackProvider
+        self.openai = openai
         self.keepAudio = keepAudio
         self.logText = logText
         self.menusEnabled = menusEnabled
@@ -223,6 +247,12 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         micDevice = try? c.decodeIfPresent(String.self, forKey: .micDevice)
         micMuted = try? c.decodeIfPresent(Bool.self, forKey: .micMuted)
         handsFree = try? c.decodeIfPresent(Bool.self, forKey: .handsFree)
+        instructions = try? c.decodeIfPresent(String.self, forKey: .instructions)
+        appNotes = try? c.decodeIfPresent([String: String].self, forKey: .appNotes)
+        planMemory = try? c.decodeIfPresent(Bool.self, forKey: .planMemory)
+        fallbackProvider = (try? c.decodeIfPresent(String.self, forKey: .fallbackProvider))
+            .flatMap { $0.flatMap(FallbackProvider.init(rawValue:)) }
+        openai = try? c.decodeIfPresent(OpenAIServer.self, forKey: .openai)
         recordings = try? count(.recordings)
         spendTodayUsd = try? c.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
         spendMonthUsd = try? c.decodeIfPresent(Double.self, forKey: .spendMonthUsd)
@@ -249,6 +279,19 @@ public struct EngineSettings: Decodable, Equatable, Sendable {
         case .micDevice(let v): s.micDevice = v
         case .micMuted(let v): s.micMuted = v
         case .handsFree(let v): s.handsFree = v
+        case .instructions(let v): s.instructions = v
+        case .appNote(let bundle, let text):
+            var notes = s.appNotes ?? [:]
+            notes[bundle] = text.isEmpty ? nil : text
+            s.appNotes = notes
+        case .planMemory(let v): s.planMemory = v
+        case .fallbackProvider(let v): s.fallbackProvider = v
+        case .openaiLabel(let v): s.openai?.label = v
+        case .openaiBaseURL(let v): s.openai?.baseURL = v
+        case .openaiModel(let v): s.openai?.model = v
+        case .openaiOutput(let v): s.openai?.output = v
+        case .openaiInputPrice(let v): s.openai?.inputUsdPerMtok = v
+        case .openaiOutputPrice(let v): s.openai?.outputUsdPerMtok = v
         }
         return s
     }
@@ -285,6 +328,21 @@ public enum SettingChange: Equatable, Sendable {
     case micMuted(Bool)
     /// Settings, "Hands-free listening".
     case handsFree(Bool)
+    /// Settings, "Custom instructions" (at most 1024 bytes).
+    case instructions(String)
+    /// Settings, a note for one app (empty text removes it).
+    case appNote(bundleId: String, text: String)
+    /// Settings, "Remember recent requests for the planner".
+    case planMemory(Bool)
+    /// Settings, "Planner".
+    case fallbackProvider(FallbackProvider)
+    case openaiLabel(String)
+    case openaiBaseURL(String)
+    case openaiModel(String)
+    case openaiOutput(OpenAIOutput)
+    /// US dollars per million tokens; nil clears it.
+    case openaiInputPrice(Double?)
+    case openaiOutputPrice(Double?)
 
     /// The `key` on the wire.
     public var key: String {
@@ -305,7 +363,91 @@ public enum SettingChange: Equatable, Sendable {
         case .micDevice: return "mic_device"
         case .micMuted: return "mic_muted"
         case .handsFree: return "hands_free"
+        case .instructions: return "instructions"
+        case .appNote: return "app_note"
+        case .planMemory: return "plan_memory"
+        case .fallbackProvider: return "fallback_provider"
+        case .openaiLabel: return "openai_label"
+        case .openaiBaseURL: return "openai_base_url"
+        case .openaiModel: return "openai_model"
+        case .openaiOutput: return "openai_output"
+        case .openaiInputPrice: return "openai_input_usd_per_mtok"
+        case .openaiOutputPrice: return "openai_output_usd_per_mtok"
         }
+    }
+}
+
+/// Who plans when no routine fits (`fallback_provider`).
+public enum FallbackProvider: String, CaseIterable, Equatable, Sendable {
+    case none, anthropic
+    case openaiCompatible = "openai_compatible"
+}
+
+/// How an OpenAI-compatible server answers (`openai_output`).
+public enum OpenAIOutput: String, CaseIterable, Equatable, Sendable {
+    case lines, tools
+}
+
+/// The OpenAI-compatible server in `settings` (`openai`). `local`,
+/// `keyAccount` and `builtIn` are read only.
+public struct OpenAIServer: Decodable, Equatable, Sendable {
+    public var label: String
+    public var baseURL: String
+    public var model: String
+    public var output: OpenAIOutput
+    public var inputUsdPerMtok: Double?
+    public var outputUsdPerMtok: Double?
+    /// The base URL is this Mac: no key, nothing leaves.
+    public var local: Bool
+    /// The Keychain account its key is read from (service
+    /// `OpenAIServer.keychainService`).
+    public var keyAccount: String
+    /// This build has the OpenAI-compatible transport.
+    public var builtIn: Bool
+
+    /// The Keychain service the engine reads planner keys from.
+    public static let keychainService = "dev.reflex.tier3"
+    /// Claude's key's account.
+    public static let anthropicAccount = "anthropic"
+
+    enum CodingKeys: String, CodingKey {
+        case label, model, output, local
+        case baseURL = "base_url"
+        case inputUsdPerMtok = "input_usd_per_mtok"
+        case outputUsdPerMtok = "output_usd_per_mtok"
+        case keyAccount = "key_account"
+        case builtIn = "built_in"
+    }
+
+    public init(label: String, baseURL: String, model: String, output: OpenAIOutput = .lines,
+                inputUsdPerMtok: Double? = nil, outputUsdPerMtok: Double? = nil, local: Bool,
+                keyAccount: String, builtIn: Bool = true) {
+        self.label = label
+        self.baseURL = baseURL
+        self.model = model
+        self.output = output
+        self.inputUsdPerMtok = inputUsdPerMtok
+        self.outputUsdPerMtok = outputUsdPerMtok
+        self.local = local
+        self.keyAccount = keyAccount
+        self.builtIn = builtIn
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
+        baseURL = (try? c.decodeIfPresent(String.self, forKey: .baseURL)) ?? ""
+        model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? ""
+        output = (try? c.decodeIfPresent(String.self, forKey: .output)).flatMap { $0.flatMap(OpenAIOutput.init(rawValue:)) } ?? .lines
+        func price(_ k: CodingKeys) -> Double? {
+            guard let v = try? c.decodeIfPresent(Double.self, forKey: k), v.isFinite, v >= 0 else { return nil }
+            return v
+        }
+        inputUsdPerMtok = price(.inputUsdPerMtok)
+        outputUsdPerMtok = price(.outputUsdPerMtok)
+        local = (try? c.decodeIfPresent(Bool.self, forKey: .local)) ?? false
+        keyAccount = (try? c.decodeIfPresent(String.self, forKey: .keyAccount)) ?? ""
+        builtIn = (try? c.decodeIfPresent(Bool.self, forKey: .builtIn)) ?? false
     }
 }
 
@@ -1046,13 +1188,19 @@ public enum ShellMessage: Equatable, Sendable {
     private enum Value: Encodable {
         case bool(Bool)
         case number(UInt64)
+        case decimal(Double)
         case string(String)
+        case object([String: String])
+        case null
         func encode(to encoder: Encoder) throws {
             var c = encoder.singleValueContainer()
             switch self {
             case .bool(let b): try c.encode(b)
             case .number(let n): try c.encode(n)
+            case .decimal(let d): try c.encode(d)
             case .string(let s): try c.encode(s)
+            case .object(let o): try c.encode(o)
+            case .null: try c.encodeNil()
             }
         }
     }
@@ -1119,6 +1267,12 @@ public enum ShellMessage: Equatable, Sendable {
             case .confirmCountdownMs(let n): v = .number(n)
             case .speedMode(let m): v = .string(m.rawValue)
             case .micDevice(let id): v = .string(id)
+            case .instructions(let t), .openaiLabel(let t), .openaiBaseURL(let t), .openaiModel(let t): v = .string(t)
+            case .appNote(let b, let t): v = .object(["bundle_id": b, "text": t])
+            case .planMemory(let b): v = .bool(b)
+            case .fallbackProvider(let p): v = .string(p.rawValue)
+            case .openaiOutput(let o): v = .string(o.rawValue)
+            case .openaiInputPrice(let d), .openaiOutputPrice(let d): v = d.map { .decimal($0) } ?? .null
             }
             w = Wire(type: "set_setting", key: c.key, value: v)
         case .appActivated(let b, let pid): w = Wire(type: "app_activated", bundleId: b, pid: pid)

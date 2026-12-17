@@ -1954,6 +1954,12 @@ final class TypePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         return YarnTie.toward(target, pill: frame.offsetBy(dx: o.x, dy: o.y), cat: shift(cat))
     }
 
+    /// The pill's frame on screen, or nil while it is not shown.
+    var pillScreenFrame: CGRect? {
+        guard panel.isVisible, !renderMode else { return nil }
+        return catAndPill.pill.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY)
+    }
+
     /// For renders: the same in the root view's space, for a target there.
     func yarnTieInRoot(toward target: CGPoint) -> YarnTie {
         let (cat, frame) = catAndPill
