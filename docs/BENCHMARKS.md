@@ -88,7 +88,25 @@ Each subcommand exists and exits with status 3, saying what it needs. None produ
 
 ## Comparison with Freefall: how to run it
 
-`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It has never been run, and there are no results.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`.
+`reflex-bench compare` runs the same typed requests through Reflex and through another agent (Freefall) on the real apps, and times each one until a check on the app's accessibility tree passes. It is built and tested against a fake host only. **It was first run on 2026-12-16 on 7 of the 20 tasks; see the results just below.** Nothing here starts without the human: `compare run` refuses to start without `--i-am-at-the-keyboard`.
+
+### First run, 2026-12-16 (7 of the 20 tasks, 3 repeats, real input)
+
+Measured with `reflex-bench compare run` on one Apple silicon laptop. Only the five Calendar view tasks and the two app-switching tasks ran; the Notes and Obsidian tasks wait for the human to prepare a folder and a vault. Freefall was commit `4ddb9ab`, run from its command line with `anthropic:claude-haiku-5-5` and its local decision model (not its default cloud one). Reflex used the same model for picks. **Times are indicative, not quotable**: the 1-minute load was about 6 during both Reflex runs, above the runner's idle limit of 5.
+
+| | Reflex before D63 | Reflex after D63 (commit `fa2db81`) | Freefall |
+|---|---:|---:|---:|
+| success | 12 of 21 (57.1%) | 21 of 21 (100%) | 18 of 21 (85.7%) |
+| median seconds, successful runs | 0.521 | 0.515 | 1.300 |
+| `no_model` tasks (9 runs) | 9 of 9 | 9 of 9 | 9 of 9 |
+| `needs_planning` tasks (6 runs) | 0 of 6 | 6 of 6 | 6 of 6 |
+| `multi_step` tasks (6 runs) | 3 of 6 | 6 of 6 | 3 of 6 |
+| cost, estimate | $0.0026 | $0.0007 | at most $0.42 (a per-task figure of $0.02 given by hand; its token logs suggest less) |
+
+- **Before D63**, Reflex picked the right routine on every `needs_planning` run and then waited on "Did you mean …?", which nobody answers in an unattended run.
+- **After D63**, the first run of each `needs_planning` task took 2.0 s and 1.5 s (one model call); the two repeats took about 0.5 s because the phrase had been learned. A fresh phrase costs the model call each time until it is learned.
+- **`switch-notes-then-obsidian`**: Freefall's own gate denied its Spotlight key press on all 3 runs. Reflex failed it before the fix because "apple notes" was not a known name for Notes.
+- **Not covered:** the other 13 tasks, voice, anything on a web page, and Freefall with its default decision model. Seven tasks on two apps say little about general ability.
 
 ### What is measured
 
