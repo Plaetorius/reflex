@@ -450,3 +450,11 @@ The human's second amendment (2026-12-15). It wins over the specification and am
 - **What:** when the model picks an existing routine and that routine is undoable, declares no risk, has no step the gate would not allow outright, and takes no value the model invented, it runs straight away. Reflex shows what it understood, and undo works as for any run. Any other pick still asks "Did you mean …?".
 - **Why:** in the first head-to-head run against Freefall (2026-12-16, 7 tasks, 3 repeats, real input), Reflex picked the right routine on all 6 runs that needed a pick and then waited on the prompt, so all 6 counted as failures; Freefall acted and passed 6 of 6.
 - **Cost accepted:** a wrong pick runs without asking. It is limited to undoable routines with no risky step.
+
+## D64. Wider real-app scope for the comparison benchmark (the human, 2026-12-16; extends D29)
+
+- **Apps both agents may drive with real input:** Notes, Obsidian, Calendar, Finder, TextEdit, System Settings, and Safari for read-only browsing of public pages (no login, no form submitted; not Brave).
+- **Content:** only invented "Bench" content. Calendar: new events titled "Bench …" on a separate "Reflex Bench" calendar; no existing event is touched and no attendee is added. Finder and TextEdit: only inside a "Reflex Bench" folder on the Desktop. System Settings: panes are opened, nothing is changed. Nothing is sent to anyone; nothing that existed before is edited or deleted.
+- **Step planning:** for these apps, Reflex may send the app's accessibility tree to Claude to plan steps. No screenshots from Reflex.
+- **Setup:** the orchestrator may create the "Reflex Bench" Notes folder and Obsidian vault itself.
+- **Spend:** $5 for the 100-task run, both agents together.
