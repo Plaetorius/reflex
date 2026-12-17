@@ -473,6 +473,10 @@ pub struct Parts {
     /// Picks an existing routine for a request nothing else matched (D38,
     /// see [`crate::pick`]). `None`: no pick.
     pub picker: Option<Arc<dyn crate::pick::RoutinePicker>>,
+    /// A safe pick runs straight away, "Understood as: …" (config
+    /// `pick_auto_run`, on by default; see [`crate::pick::auto_run`]).
+    /// Off: every pick asks "Did you mean …?".
+    pub pick_auto_run: bool,
     /// Vocabulary correction (D35), when wired.
     pub vocab: Option<crate::vocab::VocabParts>,
     /// Routines read from app menus (see [`crate::menus`]).
@@ -2196,6 +2200,7 @@ impl Session {
         use crate::settings::SessionSetting;
         match s {
             SessionSetting::Instructions(i) => self.parts.plan_context.instructions = i,
+            SessionSetting::PickAutoRun(on) => self.parts.pick_auto_run = on,
             SessionSetting::PlanMemory(on) => {
                 self.parts.plan_context.memory = on;
                 if !on {
@@ -2747,14 +2752,34 @@ impl Session {
         };
         let sentence =
             crate::everyday::sentence(&routine, &slots, self.matcher.app_names(), &req.text);
+        req.tier = Tier::Plan;
+        let auto = self.parts.pick_auto_run && {
+            let installed = self.parts.loader.installed_apps();
+            let known = |b: &str| {
+                installed
+                    .iter()
+                    .any(|a| a.bundle_id.eq_ignore_ascii_case(b))
+            };
+            crate::pick::auto_run(
+                &routine,
+                tier1.irreversible(&id),
+                self.parts.gate.as_ref(),
+                &p.slots,
+                &req.text,
+                &known,
+            )
+            .is_ok()
+        };
         let question = format!("Did you mean: {sentence}?");
         let decision = reflex_types::GateDecision {
             verdict: reflex_types::Verdict::Confirm,
             reasons: vec!["a model suggested this routine".into()],
             countdown_ms: self.own_countdown_ms(),
         };
-        req.tier = Tier::Plan;
-        if !self.parts.confirmer.confirm(&question, &decision) {
+        if auto {
+            // The run that follows shows the usual intended line.
+            self.emit(UiEvent::Notice(format!("Understood as: {sentence}")));
+        } else if !self.parts.confirmer.confirm(&question, &decision) {
             self.declined.insert((wording.to_owned(), id.clone()));
             self.emit(UiEvent::Step(format!("{question} not confirmed")));
             req.fail(
@@ -2769,7 +2794,11 @@ impl Session {
         picked.routine = Some(id.clone());
         picked.slots = slots.clone();
         picked.route = None;
-        picked.explanation = "picked by the model, confirmed by the user".into();
+        picked.explanation = if auto {
+            "picked by the model, safe to run without asking".into()
+        } else {
+            "picked by the model, confirmed by the user".into()
+        };
         let failed_before = req.failure.is_some();
         self.fire(req, &picked, &id, &slots);
         let reached = !failed_before && req.failure.is_none() && !req.stopped && req.runs > 0;
@@ -4758,6 +4787,20 @@ impl Session {
                 if !matches!(d.action, Action::Prepare(_) | Action::Intended { .. }) {
                     continue;
                 }
+            }
+            // Parts of one request ("open notes and then switch to
+            // obsidian") run in order, each through the gate: once one did
+            // not complete (failed, declined, asked for a slot), the parts
+            // after it do not run.
+            if d.clause > 0 && req.failure.is_some() {
+                if matches!(d.action, Action::Fire) {
+                    self.emit(UiEvent::Step(format!(
+                        "skipped part {} of {}: an earlier part did not complete",
+                        d.clause + 1,
+                        d.clauses
+                    )));
+                }
+                continue;
             }
             match &d.action {
                 Action::Prepare(p) => self.prepare(req, &d, p),

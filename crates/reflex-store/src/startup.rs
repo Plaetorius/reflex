@@ -1414,7 +1414,14 @@ pub const OPEN_PHRASINGS: &[&str] = &[
 /// Spoken names of an app that its name does not give, as (bundle id
 /// lowercased, name): each is added to the app's names when that app is
 /// installed and no installed app has the name already.
-const APP_ALIASES: &[(&str, &str)] = &[("com.apple.music", "itunes")];
+const APP_ALIASES: &[(&str, &str)] = &[
+    ("com.apple.music", "itunes"),
+    ("com.apple.notes", "apple notes"),
+    ("com.apple.ical", "apple calendar"),
+    ("com.apple.mail", "apple mail"),
+    ("com.apple.music", "apple music"),
+    ("com.apple.reminders", "apple reminders"),
+];
 
 /// How long a generated quit step waits for the app to exit, in
 /// milliseconds. The executor's launch timeout lives in reflex-act, which

@@ -553,6 +553,12 @@ pub struct Config {
     /// and how they ended; never text read from the screen or said for a
     /// slot). Off by default.
     pub plan_memory: bool,
+    /// A routine the model picks (D38) runs straight away, without "Did you
+    /// mean …?", when it is safe ([`crate::pick::auto_run`]): reversible,
+    /// no risky step, nothing typed, no unknown app launched, every step
+    /// allowed by the gate, every slot value in the user's own words. Any
+    /// other pick still asks. On by default.
+    pub pick_auto_run: bool,
 }
 
 /// A key written with no value (`app_notes:`) reads as empty.
@@ -608,6 +614,7 @@ impl Default for Config {
             instructions: String::new(),
             app_notes: Default::default(),
             plan_memory: false,
+            pick_auto_run: true,
         }
     }
 }
@@ -637,8 +644,9 @@ start_mode: real
 # the ANTHROPIC_API_KEY environment variable, never from this file) or
 # openai_compatible (the server below; step planning only).
 # With anthropic, the model picks one of your existing routines (it never
-# writes steps); you are asked \"Did you mean ...?\" first, and an accepted
-# choice that worked is remembered as a phrase. Only the request text and
+# writes steps); a safe choice runs at once (pick_auto_run), any other asks
+# \"Did you mean ...?\" first, and a choice that worked is remembered as a
+# phrase. Only the request text and
 # the candidate routines are sent. Daily and monthly budgets apply.
 # model: empty for the provider's default, for example claude-haiku-5-5.
 # plan_steps: true also lets the model plan steps when no routine fits,
@@ -747,6 +755,12 @@ app_notes:
 # (their words, or the command's own words when it took a name or a text,
 # and how they ended; never text read from the screen). Off by default.
 plan_memory: false
+
+# A routine the model picks for a request no phrase matched runs straight
+# away (\"Understood as: ...\") when it is safe: reversible, no risky step,
+# nothing typed, no unknown app launched, every slot value in your own
+# words. Anything else asks \"Did you mean ...?\" first. false: always ask.
+pick_auto_run: true
 
 # Routines read from each app's menu bar, so a request works in an app with
 # no hand-written map. Off until it has run on real apps: when false, no

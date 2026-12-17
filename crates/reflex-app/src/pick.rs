@@ -1,7 +1,10 @@
 //! The model picks an existing routine for a request no saved phrase
 //! matched (D38). The model never writes steps: it is given a short list of
-//! existing, reversible routines and answers one id or none. The user is
-//! asked "Did you mean …?" before anything runs.
+//! existing, reversible routines and answers one id or none. A pick that
+//! is safe runs straight away ([`auto_run`], config `pick_auto_run`, on by
+//! default): it still goes through the gate and the executor, and the user
+//! sees "Understood as: …". Any other pick asks "Did you mean …?" before
+//! anything runs.
 //!
 //! What leaves the machine, and only when the fallback is configured: the
 //! request text and, per option, its id, its sentence, up to three of its
@@ -10,7 +13,9 @@
 
 use reflex_match::plan::AppNames;
 use reflex_plan::pick::{PickError, RoutineOption, RoutinePick, MAX_PHRASES};
-use reflex_types::{CancelToken, LlmError, Routine, SlotValues, Status, StepAction};
+use reflex_types::{
+    CancelToken, GateInput, LlmError, Routine, SafetyGate, SlotValues, Status, StepAction, Verdict,
+};
 
 pub use reflex_plan::pick::MAX_ROUTINE_OPTIONS;
 
@@ -74,6 +79,144 @@ pub fn offerable(r: &Routine) -> bool {
             .iter()
             .flat_map(|x| x.steps())
             .any(|s| s.risk.is_some() || matches!(s.action, StepAction::Quit(_)))
+}
+
+/// Why a picked routine asks "Did you mean …?" instead of running straight
+/// away ([`auto_run`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsksFirst {
+    /// Not active, not reversible, or irreversible by its verb or frame
+    /// (a menu routine is irreversible: it asks on first use).
+    Irreversible,
+    /// A step declares a risk, or is a built-in action the executor gives
+    /// one.
+    Risky,
+    /// A step quits an app.
+    Quits,
+    /// A step types text, or sets a value that holds a slot.
+    TypesText,
+    /// A step launches an app that is not installed, or one named by a
+    /// slot.
+    LaunchesUnknownApp,
+    /// The gate would not allow a step outright.
+    GateAsks,
+    /// The request joins several commands ("… and then …"); one routine
+    /// would do only part of it.
+    SeveralParts,
+    /// A slot value is not in the user's own words.
+    InventedSlot,
+}
+
+/// Gate reasons that only say what is not known before the run (the label
+/// of an element found by its identifier, the secure state of a field):
+/// the gate checks the step again when it runs, with the element read, and
+/// asks then if it must.
+const KNOWN_AT_RUN: [&str; 2] = ["unknown-target", "secure-unknown"];
+
+/// Whether the request joins several commands with "then". A single
+/// routine picked for such a request does only part of it, so it asks.
+fn has_several_parts(request: &str) -> bool {
+    let words: Vec<String> = request
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    words
+        .iter()
+        .skip(1)
+        .any(|w| w == "then" || w == "puis" || w == "ensuite")
+}
+
+/// Whether a routine the model picked runs straight away, or why it asks
+/// first. It runs only when all of this holds:
+///
+/// - active, reversible, and not irreversible for the matcher
+///   (`irreversible`, by its verb or frame);
+/// - no step declares a risk or is a built-in action with one, quits an
+///   app, types text or sets a value holding a slot; a launched app is
+///   installed (`installed`) and never named by a slot;
+/// - the gate allows every step of every route on what is known before the
+///   run: nothing but [`KNOWN_AT_RUN`] reasons (those are checked again,
+///   with the element read, when the step runs);
+/// - every slot value the model gave is in the user's own words
+///   (`request`), word for word.
+pub fn auto_run(
+    routine: &Routine,
+    irreversible: bool,
+    gate: &dyn SafetyGate,
+    values: &std::collections::BTreeMap<String, String>,
+    request: &str,
+    installed: &dyn Fn(&str) -> bool,
+) -> Result<(), AsksFirst> {
+    if has_several_parts(request) {
+        return Err(AsksFirst::SeveralParts);
+    }
+    if routine.status != Status::Active
+        || !routine.reversible
+        || irreversible
+        || crate::menus::is_menu_routine(routine)
+    {
+        return Err(AsksFirst::Irreversible);
+    }
+    if routine
+        .verb
+        .as_deref()
+        .is_some_and(|v| NEVER_OFFERED_VERBS.contains(&v.trim().to_lowercase().as_str()))
+    {
+        return Err(AsksFirst::Irreversible);
+    }
+    let steps: Vec<reflex_types::Step> = routine.routes.iter().flat_map(|r| r.steps()).collect();
+    for s in &steps {
+        if s.risk.is_some() || reflex_act::system::action_risk(&s.action).is_some() {
+            return Err(AsksFirst::Risky);
+        }
+        match &s.action {
+            StepAction::Quit(_) => return Err(AsksFirst::Quits),
+            StepAction::Type(_) => return Err(AsksFirst::TypesText),
+            StepAction::AxSet { value, .. } if value.contains('{') => {
+                return Err(AsksFirst::TypesText)
+            }
+            StepAction::Launch(app) if app.contains('{') || !installed(app) => {
+                return Err(AsksFirst::LaunchesUnknownApp)
+            }
+            _ => {}
+        }
+    }
+    for s in &steps {
+        let d = gate.assess(&GateInput {
+            action: s.action.clone(),
+            target_label: None,
+            target_role: None,
+            context: None,
+            target_secure: None,
+            declared_risk: s.risk.clone(),
+            advisory_score: None,
+        });
+        let outright = match d.verdict {
+            Verdict::Allow => true,
+            Verdict::Confirm => d.reasons.iter().all(|r| KNOWN_AT_RUN.contains(&r.as_str())),
+        };
+        if !outright {
+            return Err(AsksFirst::GateAsks);
+        }
+    }
+    let said = said_words(request);
+    for v in values.values() {
+        let w = said_words(v);
+        if w.is_empty() || !said.windows(w.len()).any(|x| x == w.as_slice()) {
+            return Err(AsksFirst::InventedSlot);
+        }
+    }
+    Ok(())
+}
+
+/// Every word, lowercased, punctuation dropped (stop words kept: a slot
+/// value is matched word for word).
+fn said_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Words that say nothing about which routine is meant.
@@ -287,5 +430,98 @@ mod tests {
             Picked::Cancelled
         );
         assert_eq!(classify(Ok(RoutinePick::default())), Picked::Nothing);
+    }
+
+    fn with_steps(steps: &str) -> Routine {
+        serde_yaml_ng::from_str(&format!(
+            "id: zz.x\nverb: show\ntriggers: [\"zz x\"]\nreversible: true\nstatus: active\nroutes:\n  - via: ui\n    steps:\n{steps}"
+        ))
+        .unwrap()
+    }
+
+    fn check(r: &Routine, values: &[(&str, &str)], request: &str) -> Result<(), AsksFirst> {
+        let values: std::collections::BTreeMap<String, String> = values
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let installed = |b: &str| b == "com.example.notes";
+        auto_run(
+            r,
+            false,
+            &reflex_gate::WordGate::new(),
+            &values,
+            request,
+            &installed,
+        )
+    }
+
+    #[test]
+    fn only_a_safe_pick_runs_without_asking() {
+        use AsksFirst::*;
+        let ok = |steps: &str| check(&with_steps(steps), &[], "zz");
+        assert_eq!(ok("      - { press: cmd+4 }\n"), Ok(()));
+        // An element found by its identifier: its label is read, and the
+        // gate checks it again, when the step runs.
+        assert_eq!(
+            ok("      - ax_press: { role: MenuItem, identifier: year-view-menu-item }\n"),
+            Ok(())
+        );
+        assert_eq!(ok("      - { launch: com.example.notes }\n"), Ok(()));
+        assert_eq!(
+            ok("      - { launch: com.example.other }\n"),
+            Err(LaunchesUnknownApp)
+        );
+        assert_eq!(
+            ok("      - { launch: \"{app}\" }\n"),
+            Err(LaunchesUnknownApp)
+        );
+        assert_eq!(ok("      - { type: hello }\n"), Err(TypesText));
+        assert_eq!(ok("      - { press: return }\n"), Err(GateAsks));
+        assert_eq!(ok("      - { press: cmd+1, risk: menu }\n"), Err(Risky));
+        assert_eq!(ok("      - { quit: com.example.notes }\n"), Err(Quits));
+        let mut r = with_steps("      - { press: cmd+4 }\n");
+        r.reversible = false;
+        assert_eq!(check(&r, &[], "zz"), Err(Irreversible));
+        let r = with_steps("      - { press: cmd+4 }\n");
+        assert_eq!(
+            auto_run(
+                &r,
+                true,
+                &reflex_gate::WordGate::new(),
+                &Default::default(),
+                "zz",
+                &|_| true
+            ),
+            Err(Irreversible)
+        );
+    }
+
+    #[test]
+    fn a_slot_value_must_be_in_the_users_own_words() {
+        let r = with_steps("      - { press: cmd+4 }\n");
+        let said = "open my chat with Maria Garcia, please";
+        assert_eq!(check(&r, &[("person", "maria garcia")], said), Ok(()));
+        assert_eq!(
+            check(&r, &[("person", "jack smith")], said),
+            Err(AsksFirst::InventedSlot)
+        );
+        // Word for word: a part of a word is not the word.
+        assert_eq!(
+            check(&r, &[("person", "mari")], said),
+            Err(AsksFirst::InventedSlot)
+        );
+    }
+}
+
+#[cfg(test)]
+mod several_parts_tests {
+    use super::has_several_parts;
+
+    #[test]
+    fn a_request_joined_by_then_has_several_parts() {
+        assert!(has_several_parts("open notes and then switch to calendar"));
+        assert!(has_several_parts("open notes, then the week view"));
+        assert!(!has_several_parts("show the whole year in my calendar"));
+        assert!(!has_several_parts("then again"));
     }
 }

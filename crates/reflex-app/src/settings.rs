@@ -78,6 +78,8 @@ pub enum Change {
     AppNote(String, String),
     /// `plan_memory`.
     PlanMemory(bool),
+    /// `pick_auto_run`.
+    PickAutoRun(bool),
     /// `fallback.provider`.
     FallbackProvider(FallbackProvider),
     /// `fallback.openai_compatible.*`.
@@ -169,6 +171,7 @@ impl Change {
             "mic_muted" => Change::MicMuted(flag()?),
             "hands_free" => Change::HandsFree(flag()?),
             "plan_memory" => Change::PlanMemory(flag()?),
+            "pick_auto_run" => Change::PickAutoRun(flag()?),
             "instructions" => {
                 let text = value.as_str().ok_or_else(|| {
                     format!("set_setting: instructions takes a string, not {value}")
@@ -322,6 +325,7 @@ impl Change {
                 );
             }
             Change::PlanMemory(v) => (&["plan_memory"], v.to_string()),
+            Change::PickAutoRun(v) => (&["pick_auto_run"], v.to_string()),
             Change::FallbackProvider(p) => (&["fallback", "provider"], p.name().to_owned()),
             Change::KeepAudio(v) => (&["keep_audio"], v.to_string()),
             Change::LogText(v) => (&["log_text"], v.to_string()),
@@ -379,6 +383,7 @@ impl Change {
                 c.app_notes.insert(id, v);
             }
             Change::PlanMemory(v) => c.plan_memory = v,
+            Change::PickAutoRun(v) => c.pick_auto_run = v,
             Change::FallbackProvider(p) => c.fallback.provider = p,
             Change::OpenAi(f) => {
                 let o = &mut c.fallback.openai_compatible;
@@ -881,6 +886,9 @@ pub enum SessionSetting {
     Instructions(reflex_plan::CustomInstructions),
     /// Pass the last few requests to the planner or not.
     PlanMemory(bool),
+    /// Run a safe model pick straight away or always ask (see
+    /// [`crate::pick::auto_run`]).
+    PickAutoRun(bool),
 }
 
 /// The planner's custom instructions in `config`.
@@ -1002,6 +1010,7 @@ impl SettingsHost {
                     .collect(),
             ),
             plan_memory: Some(self.config.plan_memory),
+            pick_auto_run: Some(self.config.pick_auto_run),
             fallback_provider: Some(self.config.fallback.provider.name().to_owned()),
             openai: Some(crate::protocol::OpenAiInfo::of(
                 &self.config.fallback.openai_compatible,
@@ -1034,6 +1043,9 @@ impl SettingsHost {
             }
             Change::PlanMemory(on) => {
                 applied.session = Some(Input::Setting(SessionSetting::PlanMemory(on)));
+            }
+            Change::PickAutoRun(on) => {
+                applied.session = Some(Input::Setting(SessionSetting::PickAutoRun(on)));
             }
             Change::FallbackProvider(p) => {
                 self.values.fallback_enabled = p != FallbackProvider::None;
@@ -1234,6 +1246,7 @@ mod tests {
             ("mic_muted", serde_json::json!(true)),
             ("hands_free", serde_json::json!(true)),
             ("plan_memory", serde_json::json!(true)),
+            ("pick_auto_run", serde_json::json!(false)),
             (
                 "instructions",
                 serde_json::json!("Prefer keyboard shortcuts. Use #general"),

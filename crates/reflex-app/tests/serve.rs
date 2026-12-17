@@ -1303,7 +1303,7 @@ fn settings_are_read_changed_kept_and_applied_to_the_next_prompt() {
     assert_eq!(
         line,
         format!(
-            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"mic_device":"","mic_muted":false,"hands_free":false,"instructions":"","app_notes":{{}},"plan_memory":false,"fallback_provider":"none","openai":{{"label":"lm-studio","base_url":"http://localhost:1234/v1","model":"","output":"lines","input_usd_per_mtok":null,"output_usd_per_mtok":null,"local":true,"key_account":"openai-compatible.lm-studio","built_in":{openai}}},"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
+            r#"{{"type":"settings","settings":{{"keep_audio":false,"log_text":true,"menus_enabled":false,"fallback_enabled":false,"confirm_countdown_ms":15000,"show_cursor":true,"learn_enabled":false,"speed_mode":"balanced","background_mode":false,{tier2}"show_me":false,"sound_match_enabled":false,"act_early":false,"mic_device":"","mic_muted":false,"hands_free":false,"instructions":"","app_notes":{{}},"plan_memory":false,"pick_auto_run":true,"fallback_provider":"none","openai":{{"label":"lm-studio","base_url":"http://localhost:1234/v1","model":"","output":"lines","input_usd_per_mtok":null,"output_usd_per_mtok":null,"local":true,"key_account":"openai-compatible.lm-studio","built_in":{openai}}},"recordings":2,"spend_today_usd":0.0,"spend_month_usd":0.5}}}}"#
         )
     );
     let t0 = std::time::Instant::now();

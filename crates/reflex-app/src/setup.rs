@@ -556,6 +556,7 @@ pub fn fixture_parts(
         on_load: None,
         app_finder: None,
         picker: None,
+        pick_auto_run: true,
         confirm_memory: None,
         menus: crate::menus::MenuParts::default(),
         phrases: None,
@@ -769,6 +770,7 @@ pub fn mac_parts(
         on_load: Some(on_load),
         app_finder: Some(Arc::new(crate::lookup::SystemApps)),
         picker: None,
+        pick_auto_run: true,
         confirm_memory: crate::confirms::ConfirmMemory::default_location()
             .map(|p| Arc::new(crate::confirms::ConfirmMemory::at(p))),
         menus: crate::menus::MenuParts {

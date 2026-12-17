@@ -218,6 +218,9 @@ pub struct SettingsInfo {
     /// `plan_memory`: the planner sees the last few requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_memory: Option<bool>,
+    /// `pick_auto_run`: a safe model pick runs without "Did you mean …?".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_auto_run: Option<bool>,
     /// `fallback_provider`: `none`, `anthropic` or `openai_compatible`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_provider: Option<String>,

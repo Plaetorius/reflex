@@ -117,6 +117,9 @@ fn harness(
     parts.loader = loader.clone();
     parts.kill = kill.clone();
     parts.picker = Some(picker);
+    // These tests are about the asked pick: "Did you mean …?" every time
+    // (`tests/pick_auto.rs` has the picks that run straight away).
+    parts.pick_auto_run = false;
     tweak(&mut parts);
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = {

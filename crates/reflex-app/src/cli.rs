@@ -454,6 +454,7 @@ fn build_session(o: &Options, config: &Config, lines: &StdinLines) -> Result<Bui
     parts.plan_stats = fb.step_stats(&config.fallback);
     parts.plan_apps = config.fallback.plan_apps.clone();
     parts.picker = fb.picker.clone();
+    parts.pick_auto_run = config.pick_auto_run;
     parts.menus.enabled = config.menus.enabled;
     parts.learn.enabled = config.learn.enabled;
     parts.learn.source = fb.learn.clone();
@@ -991,6 +992,7 @@ fn serve_command(o: &Options) -> i32 {
         enabled: config.act_early,
         stable_ms: config.act_early_stable_ms,
     };
+    let pick_auto_run = config.pick_auto_run;
     let plan_context = crate::session::PlanContextParts {
         instructions: crate::settings::instructions_of(&config),
         memory: config.plan_memory,
@@ -1252,6 +1254,7 @@ fn serve_command(o: &Options) -> i32 {
         parts.plan_stats = plan_stats;
         parts.plan_apps = plan_apps;
         parts.picker = picker;
+        parts.pick_auto_run = pick_auto_run;
         parts.menus.enabled = menus_enabled;
         parts.learn = learn;
         parts.speed = speed_mode;

@@ -454,22 +454,49 @@ when `plan_steps: true`, else "no match".
   `reflex-plan`) says "Daily budget reached", "Monthly budget reached",
   "Request over the per-request budget" or "Spend ledger cannot be read",
   and ends as `no_match` with nothing sent.
-- **Asked first, always:** "Did you mean: <sentence>?" on the confirm
+- **Run straight away when safe** (`pick_auto_run`, on by default;
+  `pick::auto_run`): no question, "Understood as: <sentence>" shows, then
+  the usual intended line, and the routine runs through the gate and the
+  executor as any run. Safe means all of: active, reversible and not
+  irreversible for the matcher (a menu routine is not); no step declares a
+  risk or is a built-in action with one, quits an app, types text or sets
+  a value holding a slot; a launched app is installed and not named by a
+  slot; the gate allows every step of every route on what is known before
+  the run (only "unknown-target" and "secure-unknown", which the gate
+  checks again with the element read when the step runs, are let through:
+  if it asks then, the usual prompt shows); every slot value the model gave
+  is in the request word for word.
+- **Asked first otherwise:** "Did you mean: <sentence>?" on the confirm
   prompt, with the configured countdown; running out is a no. This is
   besides anything the gate asks later. Declined: outcome `pick_declined`,
   nothing runs, nothing is learned, and that routine is not offered again
-  for that wording this session.
+  for that wording this session. With `pick_auto_run: false` every pick
+  asks.
 - **Accepted:** the routine runs through the normal path (gate, dry run,
   records), tier `plan`, with the routine's id in the record. Slot values
   are copied from the request; a trigger is written out with them and
   matched again at tier 1, so entities resolve as for any match.
-- **Learned:** when the run reached its goal in real mode, the wording is
+- **Learned:** when the run reached its goal in real mode (its check
+  passed; a pick that ran straight away the same), the wording is
   stored as a learned phrase of the routine (slot values as `{name}`), and
   "Learned: “…”" shows. The next time it matches at tier 1 with no call.
   Dry run never learns. A real tier 1 run through a learned phrase counts a
   success or a failure; the store drops a phrase with more failures than
   successes. "Undo that" right after a learning or a run through a learned
-  phrase forgets it.
+  phrase forgets it (for a pick that ran straight away too: the same
+  path).
+
+What `reflex run` prints for a pick that runs straight away (fixture,
+without `--real`):
+
+```text
+note: Thinking…
+note: Understood as: Mute Fixture
+intended: Mute Fixture
+  would set #<redacted> to "1"
+Dry run: Mute Fixture (not done)
+record: tier Plan, routine fixture.mute, route ui#0, time-to-done -, ok false
+```
 
 Every durable learning goes through one function: the phrase is made from
 the request as it may be recorded (own corrections scrubbed, inherited
@@ -674,6 +701,7 @@ hands_free: false             # true: listen without the key for "Reflex, ..." (
 instructions: ""              # custom instructions for the planner (see "What the planner is told")
 app_notes:                    # a note per app for the planner, by bundle id: com.apple.Notes: "..."
 plan_memory: false            # true: the planner sees the last few requests made in plan_apps apps (no slot values)
+pick_auto_run: true           # a safe model pick runs without "Did you mean ...?"; false: every pick asks
 act_early_stable_ms: 300      # how long the same match must hold on the words heard so far (a target value, not measured)
 speed_mode: balanced          # pause after each passed step: deliberate 0.6 s | balanced 0.15 s | fast none; checks unchanged
 background_mode: false        # true: real input acts inside the app (pointer and front app left alone) where it can
@@ -940,7 +968,7 @@ Engine to shell:
 | `pointer` | `x`, `y`, `w`, `h` (global screen points, origin top left of the main display), `action` (`press`/`click`), `label` (the control's title, or null) | a live step is about to press or click an on-screen control (see "The drawn cursor") |
 | `pointer_hide` | | the request that sent a `pointer` ended, whatever its outcome |
 | `automation` | `targets` [{`bundle_id`, `name`, `state` (`granted`/`denied`/`not_asked`/`unknown`)}] | answer to `check_automation` and `request_automation` (see "Automation") |
-| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `act_early`?, `mic_device`?, `mic_muted`?, `hands_free`?, `instructions`?, `app_notes`? {bundle id: note}, `plan_memory`?, `fallback_provider`?, `openai`? {`label`, `base_url`, `model`, `output`, `input_usd_per_mtok`, `output_usd_per_mtok`, `local`, `key_account`, `built_in`}, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
+| `settings` | `settings` {`keep_audio`, `log_text`, `menus_enabled`, `fallback_enabled`, `confirm_countdown_ms`, `show_cursor`, `learn_enabled`, `speed_mode`?, `background_mode`?, `tier2_enabled`? (only in a build with tier 2), `show_me`?, `sound_match_enabled`?, `act_early`?, `mic_device`?, `mic_muted`?, `hands_free`?, `instructions`?, `app_notes`? {bundle id: note}, `plan_memory`?, `pick_auto_run`?, `fallback_provider`?, `openai`? {`label`, `base_url`, `model`, `output`, `input_usd_per_mtok`, `output_usd_per_mtok`, `local`, `key_account`, `built_in`}, `recordings`?, `spend_today_usd`?, `spend_month_usd`?} | answer to `get_settings` and to every `set_setting`, applied or not: always the full state. `recordings` is the count of kept presses, the spend figures come from the spend guard's ledger; each is absent when it cannot be read |
 
 Shell to engine: `hello` {`protocol`} (optional), `typed` {`text`},
 `talk_down`, `talk_up`, `talk_cancel`, `speaking` {`on`} (see "Reflex's own voice"), `confirm` {`id`, `yes`},
@@ -977,7 +1005,8 @@ is the same as `quit`.
 `settings`. Keys: `keep_audio`, `log_text`, `menus_enabled`,
 `fallback_enabled`, `show_cursor`, `learn_enabled`, `background_mode`,
 `show_me`, `sound_match_enabled`, `act_early`, `tier2_enabled` (only in a
-build with tier 2), `mic_muted`, `hands_free`, `plan_memory` (booleans),
+build with tier 2), `mic_muted`, `hands_free`, `plan_memory`,
+`pick_auto_run` (booleans),
 `mic_device` (a device id string, empty for
 the system default; one line, at most 256 bytes; applies at the next
 start), `speed_mode` (`deliberate`, `balanced` or `fast`), `confirm_countdown_ms` (a whole number,
@@ -1020,8 +1049,8 @@ no audio kept). Only then is the change applied, without a restart:
 - `mic_muted`, `hands_free`: at once, in the recognizer (Mac target).
   Hands-free that turns itself off (it could not record) is shown as off
   in `settings`, with a `notice`; the file keeps what the user chose.
-- `instructions`, `app_note`, `plan_memory`: between requests (turning the
-  memory off forgets it).
+- `instructions`, `app_note`, `plan_memory`, `pick_auto_run`: between
+  requests (turning the memory off forgets it).
 - `fallback_provider` and the `openai_*` keys: the fallback is built again
   as at start (an `openai_*` change only while the provider is
   `openai_compatible`), with a `notice`.
@@ -1355,6 +1384,19 @@ child runs its program, which closes it). Without the retry, a restart right
 after a quit could be refused; the lock tests failed about 1 run in 17 that
 way when the child-spawning test overlapped the re-acquire.
 
+### Requests in several parts
+
+"Open notes and then switch to obsidian": the matcher (`reflex-match`,
+`Matcher::clauses`) cuts a request at "and then", "after that", "and
+also", "and", "then" or "also" (a comma is dropped first, so ", then" is
+"then") only when every part matches a routine at tier 1 strictly, no
+model; a part that names no app may borrow the app of the part before.
+Otherwise the request is one part. The session runs the parts in order,
+each through the gate (a risky part asks as usual), and stops at the first
+part that did not complete (it failed, was declined, or asked for a slot):
+"skipped part 2 of 2: an earlier part did not complete", and the later
+parts show no intended line (`tests/compound.rs`).
+
 ### Barge-in
 
 A new request while one is still in progress replaces it (`src/session.rs`,
@@ -1519,7 +1561,14 @@ swift test --package-path crates/reflex-app/swift --scratch-path target/reflex-a
   (comments kept, permissions kept, absent keys added), refused for a
   broken or unreadable file and for bad values, and applied to the running
   session (fallback and menus on and off, the log text switch).
-- `tests/pick.rs`: the routine pick with a recording fake picker.
+- `tests/pick.rs`: the routine pick with a recording fake picker (the
+  asked path, `pick_auto_run` off).
+- `tests/pick_auto.rs`: a safe pick runs straight away, learns only after
+  its check passed and is forgotten by an undo; the setting off, a pick
+  the gate would ask about, an irreversible (menu) pick and a slot value
+  the user never said still ask; the exact `reflex run` lines.
+- `tests/compound.rs`: requests in several parts, however joined; a failed
+  or declined part stops the rest.
 - `tests/phrases.rs`: `reflex phrases` on the fixture store.
 - `tests/voice_e2e.rs` (`scripts/voice-e2e.sh`): voice to action end to
   end. It starts `reflex --dry serve` in a temporary support folder with
